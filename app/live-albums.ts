@@ -14,10 +14,15 @@ export function createLiveAlbumLoader(
     try {
       return await Promise.race([
         Promise.resolve().then(request),
-        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        }),
       ]);
-    } catch { return null; }
-    finally { clearTimeout(timer); }
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   };
   const usable = (album: SpotifyAlbum | null) => Boolean(album?.tracks?.items?.length);
   return {
@@ -37,6 +42,7 @@ export function createLiveAlbumLoader(
         }
         // Fallback catalogs use their own IDs; playback identity stays Spotify's.
         const result = { ...full, id: album.id, images: album.images?.length ? album.images : full.images };
+        if (albums.size >= 100) albums.delete(albums.keys().next().value!);
         albums.set(album.id, result);
         retryAt.delete(album.id);
         return result;

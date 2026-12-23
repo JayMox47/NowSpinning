@@ -1,11 +1,27 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { useCallback, memo, useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import Image from "next/image";
 import { getConfig, type MusicFrameConfig } from "./config";
-import { beginSpotifyLogin, completeSpotifyLogin, disconnectSpotify, getAlbum, getCurrentlyPlaying, isSpotifyConnected, type SpotifyAlbum } from "./spotify";
-import { cacheAlbum, defaultAlbumIds, loadCatalogAlbum, resolveCurrentlyPlaying, searchCatalog } from "./catalog";
-import { createLiveAlbumLoader } from "./live-albums";
+import {
+  beginSpotifyLogin,
+  completeSpotifyLogin,
+  disconnectSpotify,
+  getAlbum,
+  isSpotifyConnected,
+  type SpotifyAlbum,
+} from "./spotify";
+import {
+  cacheAlbum,
+  defaultAlbumIds,
+  loadCatalogAlbum,
+  defaultAlbums,
+  getCachedAlbum,
+  searchCatalog,
+} from "./catalog";
+import { usePlayback } from "./usePlayback";
+import { coverColors } from "./cover-colors";
+import { activeIndex } from "./tracks";
 
 const demoAlbum: SpotifyAlbum = {
   id: "demo",
@@ -16,11 +32,23 @@ const demoAlbum: SpotifyAlbum = {
   label: "Arcline Records",
   genres: ["Ambient soul"],
   total_tracks: 10,
-  tracks: { items: ["First Light", "Soft Geometry", "Mercury Glass", "June in Reverse", "Still Life", "Afterimage", "Blue Hour", "Inner Sleeve", "Low Orbit", "Chromatic Nocturne"].map((name, i) => ({ id: String(i), name, track_number: i + 1, disc_number: 1, duration_ms: 0 })) },
+  tracks: {
+    items: [
+      "First Light",
+      "Soft Geometry",
+      "Mercury Glass",
+      "June in Reverse",
+      "Still Life",
+      "Afterimage",
+      "Blue Hour",
+      "Inner Sleeve",
+      "Low Orbit",
+      "Chromatic Nocturne",
+    ].map((name, i) => ({ id: String(i), name, track_number: i + 1, disc_number: 1, duration_ms: 0 })),
+  },
 };
 
-type DisplayMode = "live" | "standby" | "pinned";
-type DrawerView = "rotation" | "pin";
+type DrawerView = "rotation" | "edit";
 
 const ALBUMS_KEY = "music-frame.standby-albums";
 const INTERVAL_KEY = "music-frame.rotation-interval";
@@ -34,329 +62,576 @@ const shuffled = <T,>(items: T[]) => {
   return copy;
 };
 
-const AlbumArt = ({ album }: { album: SpotifyAlbum }) => {
-  const src = album.images?.[0]?.url;
-  if (src) return <Image className="cover-image" src={src} alt={`${album.name} album cover`} fill sizes="(max-width: 720px) 92vw, 720px" unoptimized crossOrigin="anonymous" />;
-  return (
-    <div className="demo-cover" aria-label="Abstract placeholder album artwork">
-      <span className="orbit orbit-one" /><span className="orbit orbit-two" />
-      <span className="demo-mark">CN</span><span className="demo-caption">ARCLINE • 078</span>
-    </div>
-  );
+function updateAccent(image: HTMLImageElement) {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 36;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return;
+    ctx.drawImage(image, 0, 0, 36, 36);
+    const pixels = ctx.getImageData(0, 0, 36, 36).data;
+    const colors = coverColors(pixels);
+    if (!colors) return;
+    const root = document.documentElement;
+    root.style.setProperty("--color-one", colors[0]);
+    root.style.setProperty("--color-two", colors[1]);
+  } catch {
+    /* A remote image may disallow canvas reads; keep the current accent. */
+  }
+}
+const icons = {
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  add: "M5 12h14M12 5v14",
+  remove: "M5 12h14",
+  rotation: "M3 5v14M7 5v14M11 5v14M15 5l5 14",
+  fullscreen: "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",
+  next: "M5 5l10 7-10 7zM19 5v14",
+  pin: "M9 4h6v5l3 4v1H6v-1l3-4zM12 14v7",
+  close: "M6 6l12 12M6 18L18 6",
+  search: "M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
+  spotify: "M4 9q8-3 16 1M5 13q7-2.5 14 1M6 17q6-2 11 1",
 };
-
-export default function MusicPoster() {
-  const [album, setAlbum] = useState<SpotifyAlbum>(demoAlbum);
-  const [mode, setMode] = useState<DisplayMode>("standby");
-  const [connected, setConnected] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerView, setDrawerView] = useState<DrawerView>("rotation");
-  const [query, setQuery] = useState("");
-  const [lastSearch, setLastSearch] = useState("");
-  const [results, setResults] = useState<SpotifyAlbum[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [controlsVisible, setControlsVisible] = useState(true);
-  const [notice, setNotice] = useState("");
-  const [isPinned, setIsPinned] = useState(false);
-  const [currentTrackId, setCurrentTrackId] = useState<string | null>(null);
-  const [currentTrackName, setCurrentTrackName] = useState<string | null>(null);
-  const [currentTrackNumber, setCurrentTrackNumber] = useState<number | null>(null);
-  const [currentDiscNumber, setCurrentDiscNumber] = useState<number | null>(null);
-  const [standbyIds, setStandbyIds] = useState<string[]>([]);
-  const [standbyAlbums, setStandbyAlbums] = useState<SpotifyAlbum[]>([]);
-  const [rotationMs, setRotationMs] = useState(30000);
-  const [config, setConfig] = useState<MusicFrameConfig | null>(null);
-  const pinned = useRef<SpotifyAlbum | null>(null);
-  const standbyQueue = useRef<string[]>([]);
-  const lastStandbyId = useRef<string | null>(null);
-  const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liveAlbumId = useRef<string | null>(null);
-  const liveAlbums = useRef<ReturnType<typeof createLiveAlbumLoader> | null>(null);
-  const displayedLiveDetails = useRef<SpotifyAlbum | null>(null);
-  const [tracklistUnavailable, setTracklistUnavailable] = useState(false);
-  const displayMode = useRef<DisplayMode>("standby");
-  const standbyStarted = useRef(false);
-
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let attempts = 0;
-    const loadConfig = () => {
-      const next = getConfig();
-      if (next.spotifyClientId || attempts++ >= 20) setConfig(next);
-      else timer = setTimeout(loadConfig, 100);
-    };
-    timer = setTimeout(loadConfig, 0);
-    return () => { if (timer) clearTimeout(timer); };
-  }, []);
-
-  const updateAccent = useCallback((candidate: SpotifyAlbum) => {
-    const url = candidate.images?.[0]?.url;
-    if (!url) return;
-    const image = new window.Image(); image.crossOrigin = "anonymous"; image.src = url;
-    image.onload = () => {
-      try {
-        const canvas = document.createElement("canvas"); canvas.width = canvas.height = 36;
-        const ctx = canvas.getContext("2d", { willReadFrequently: true }); if (!ctx) return;
-        ctx.drawImage(image, 0, 0, 36, 36);
-        const pixels = ctx.getImageData(0, 0, 36, 36).data;
-        const buckets = new Map<string, { r: number; g: number; b: number; count: number; saturation: number }>();
-        for (let i = 0; i < pixels.length; i += 16) {
-          const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
-          const max = Math.max(r, g, b), min = Math.min(r, g, b), saturation = max - min;
-          const key = `${Math.round(r / 32)},${Math.round(g / 32)},${Math.round(b / 32)}`;
-          const bucket = buckets.get(key) || { r: 0, g: 0, b: 0, count: 0, saturation: 0 };
-          bucket.r += r; bucket.g += g; bucket.b += b; bucket.count++; bucket.saturation += saturation;
-          buckets.set(key, bucket);
-        }
-        const palette = [...buckets.values()].map(color => ({
-          r: Math.round(color.r / color.count), g: Math.round(color.g / color.count), b: Math.round(color.b / color.count),
-          score: color.count * (1 + color.saturation / color.count / 90),
-        })).sort((a, b) => b.score - a.score);
-        const first = palette[0];
-        const second = palette.find(color => Math.hypot(color.r - first.r, color.g - first.g, color.b - first.b) > 75) || palette[1] || first;
-        const soften = (color: typeof first) => `rgb(${Math.round(color.r * .62)}, ${Math.round(color.g * .62)}, ${Math.round(color.b * .62)})`;
-        const root = document.documentElement;
-        root.style.setProperty("--color-one", soften(first));
-        root.style.setProperty("--color-two", soften(second));
-        root.style.setProperty("--accent", `rgb(${second.r}, ${second.g}, ${second.b})`);
-      } catch { /* A remote image may disallow canvas reads; keep the current accent. */ }
-    };
-  }, []);
-
-  const showAlbum = useCallback((next: SpotifyAlbum, nextMode: DisplayMode) => { displayMode.current = nextMode; setAlbum(next); setMode(nextMode); updateAccent(next); }, [updateAccent]);
-
-  const showStandby = useCallback(async () => {
-    setCurrentTrackId(null);
-    setCurrentTrackName(null);
-    setCurrentTrackNumber(null);
-    setCurrentDiscNumber(null);
-    if (!standbyIds.length) { showAlbum(demoAlbum, "standby"); return; }
-    if (!standbyQueue.current.length) {
-      standbyQueue.current = shuffled(standbyIds);
-      if (standbyQueue.current.length > 1 && standbyQueue.current[0] === lastStandbyId.current) {
-        [standbyQueue.current[0], standbyQueue.current[1]] = [standbyQueue.current[1], standbyQueue.current[0]];
-      }
-    }
-    const id = standbyQueue.current.shift()!;
-    lastStandbyId.current = id;
-    try {
-      const next = await loadCatalogAlbum(id) || (config && connected ? await getAlbum(id, config) : null);
-      if (next) {
-        await cacheAlbum(next);
-        if (!pinned.current && !liveAlbumId.current) showAlbum(next, "standby");
-      }
-    } catch { /* Keep the current album on screen when a source is unavailable. */ }
-  }, [config, connected, showAlbum, standbyIds]);
-
-  useEffect(() => {
-    standbyQueue.current = [];
-    if (lastStandbyId.current && !standbyIds.includes(lastStandbyId.current)) lastStandbyId.current = null;
-  }, [standbyIds]);
-
-  useEffect(() => {
-    if (standbyStarted.current || !standbyIds.length || pinned.current || displayMode.current === "live") return;
-    standbyStarted.current = true;
-    void showStandby();
-  }, [standbyIds, showStandby]);
-
-  useEffect(() => {
-    if (!config) return;
-    Promise.resolve().then(() => {
-      try {
-        const savedAlbums = JSON.parse(localStorage.getItem(ALBUMS_KEY) || "null");
-        setStandbyIds(Array.isArray(savedAlbums) ? savedAlbums : config.standbyAlbumIds);
-        const savedInterval = Number(localStorage.getItem(INTERVAL_KEY));
-        setRotationMs(savedInterval >= 10000 ? savedInterval : config.carouselIntervalMs);
-      } catch { setStandbyIds(config.standbyAlbumIds); }
-    });
-    completeSpotifyLogin(config).catch(() => setNotice("Spotify sign-in could not be completed.")).finally(() => setConnected(isSpotifyConnected()));
-  }, [config]);
-
-  useEffect(() => {
-    if (!standbyIds.length) { Promise.resolve().then(() => setStandbyAlbums([])); return; }
-    let disposed = false;
-    const loadAlbums = async () => {
-      const items: SpotifyAlbum[] = [];
-      for (const id of standbyIds) {
-        if (disposed) return;
-        const item = await loadCatalogAlbum(id).catch(() => null) || (config && connected ? await getAlbum(id, config).catch(() => null) : null);
-        if (item) { items.push(item); await cacheAlbum(item); }
-      }
-      if (!disposed) setStandbyAlbums(items);
-    };
-    loadAlbums();
-    return () => { disposed = true; };
-  }, [config, connected, standbyIds]);
-
-  useEffect(() => {
-    if (!config) return;
-    let disposed = false;
-    let polling = false;
-    const loader = liveAlbums.current ||= createLiveAlbumLoader(
-      current => getAlbum(current.id, config),
-      current => resolveCurrentlyPlaying(current.name, current.artists?.[0]?.name || "", current.id),
-    );
-    const poll = async () => {
-      if (polling || pinned.current || !isSpotifyConnected()) return;
-      polling = true;
-      try {
-        const playing = await getCurrentlyPlaying(config);
-        if (disposed || pinned.current) return;
-        const current = playing?.item?.album;
-        if (!disposed && playing?.is_playing && current) {
-          const trackId = playing.item?.id || null;
-          setCurrentTrackId(trackId);
-          setCurrentTrackName(playing.item?.name || null);
-          setCurrentTrackNumber(playing.item?.track_number || null);
-          setCurrentDiscNumber(playing.item?.disc_number || null);
-          if (liveAlbumId.current !== current.id) {
-            liveAlbumId.current = current.id;
-            displayedLiveDetails.current = loader.get(current.id) || null;
-            setTracklistUnavailable(false);
-            showAlbum(displayedLiveDetails.current || { ...current, tracks: current.tracks || { items: [] } }, "live");
-          }
-          if (!displayedLiveDetails.current) {
-            void loader.load(current).then(full => {
-              if (disposed || pinned.current || liveAlbumId.current !== current.id) return;
-              setTracklistUnavailable(!full);
-              if (full && displayedLiveDetails.current !== full) {
-                displayedLiveDetails.current = full;
-                void cacheAlbum(full);
-                showAlbum(full, "live");
-              }
-            });
-          }
-        } else if (!disposed) {
-          liveAlbumId.current = null;
-          setCurrentTrackId(null);
-          setCurrentTrackName(null);
-          setCurrentTrackNumber(null);
-          setCurrentDiscNumber(null);
-          if (displayMode.current === "live") await showStandby();
-        }
-      } catch { if (!disposed) setConnected(isSpotifyConnected()); }
-      finally { polling = false; }
-    };
-    poll(); const interval = window.setInterval(poll, Math.max(config.pollIntervalMs, 5000));
-    return () => { disposed = true; window.clearInterval(interval); };
-  }, [config, showAlbum, showStandby]);
-
-  useEffect(() => {
-    if (!config) return;
-    const interval = window.setInterval(() => { if (!pinned.current && mode !== "live") showStandby(); }, rotationMs);
-    return () => window.clearInterval(interval);
-  }, [config, mode, rotationMs, showStandby]);
-
-  useEffect(() => {
-    const reveal = () => { setControlsVisible(true); if (hideTimer.current) clearTimeout(hideTimer.current); hideTimer.current = setTimeout(() => { if (!drawerOpen) setControlsVisible(false); }, 3000); };
-    ["mousemove", "touchstart", "keydown"].forEach(event => window.addEventListener(event, reveal, { passive: true })); reveal();
-    return () => ["mousemove", "touchstart", "keydown"].forEach(event => window.removeEventListener(event, reveal));
-  }, [drawerOpen]);
-
-  const toggleFullscreen = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
-  const toggleConnection = () => {
-    if (!config) return;
-    if (connected) { disconnectSpotify(); setConnected(false); pinned.current = null; showAlbum(demoAlbum, "standby"); }
-    else if (!config.spotifyClientId || config.spotifyClientId.includes("YOUR_")) setNotice("Add your Spotify Client ID in public/config.js first.");
-    else beginSpotifyLogin(config);
-  };
-  const pinAlbum = (chosen: SpotifyAlbum) => { pinned.current = chosen; setIsPinned(true); showAlbum(chosen, "pinned"); setDrawerOpen(false); };
-  const resumeAuto = () => { pinned.current = null; setIsPinned(false); setDrawerOpen(false); showStandby(); };
-  const saveStandbyIds = (ids: string[]) => { setStandbyIds(ids); localStorage.setItem(ALBUMS_KEY, JSON.stringify(ids)); };
-  const useDefaultRotation = () => {
-    standbyQueue.current = [];
-    standbyStarted.current = false;
-    saveStandbyIds([...defaultAlbumIds]);
-    setNotice("Built-in album collection loaded. You can still add or remove albums.");
-  };
-  const submitSearch = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const term = query.trim();
-    if (!term || searching) return;
-    setSearching(true); setLastSearch(term); setResults([]);
-    try { setResults(await searchCatalog(term)); }
-    catch { setNotice("Album search is temporarily unavailable."); }
-    finally { setSearching(false); }
-  };
-  const addToRotation = async (chosen: SpotifyAlbum) => {
-    if (standbyIds.includes(chosen.id)) { setNotice("That album is already in the rotation."); return; }
-    setSearching(true);
-    try {
-      const full = await loadCatalogAlbum(chosen.id) || chosen;
-      await cacheAlbum(full);
-      saveStandbyIds([...standbyIds, full.id]); setStandbyAlbums(current => [...current, full]); setQuery(""); setLastSearch(""); setResults([]);
-    } catch { setNotice("That album could not be downloaded. Please try again."); }
-    finally { setSearching(false); }
-  };
-  const removeFromRotation = (id: string) => saveStandbyIds(standbyIds.filter(albumId => albumId !== id));
-  const changeRotation = (milliseconds: number) => { setRotationMs(milliseconds); localStorage.setItem(INTERVAL_KEY, String(milliseconds)); };
-  const tracks = album.tracks?.items || [];
-  const trackCount = tracks.length || (mode === "live" ? album.total_tracks : 0);
-  const posterStyle = { "--track-rows": Math.ceil(trackCount / 2) } as CSSProperties;
-  const year = album.release_date?.slice(0, 4) || "—";
-  const detail = album.genres?.[0] || album.label || album.album_type || "Album";
-  const titleWords = (title: string) => title
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/\([^)]*\)|\[[^[]*]/g, " ")
-    .split(/\s+(?:feat(?:uring)?|ft)\.?\s+/i, 1)[0]
-    .replace(/\s+[-–—]\s+(?:remaster(?:ed)?|live|edit|mix|version|mono|stereo).*$/i, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  const fuzzyTitleMatch = (left: string, right: string) => {
-    const a = titleWords(left), b = titleWords(right);
-    const wordsToCompare = Math.min(2, a.length, b.length);
-    if (!wordsToCompare) return false;
-    if (wordsToCompare === 1 && Math.min(a[0].length, b[0].length) < 3) return false;
-    return a.slice(0, wordsToCompare).every((word, index) => word === b[index]);
-  };
-  const playingTrack = (track: { id: string; name: string; track_number: number; disc_number: number }) =>
-    currentTrackId === track.id ||
-    Boolean(currentTrackNumber && track.track_number === currentTrackNumber && (!currentDiscNumber || track.disc_number === currentDiscNumber)) ||
-    Boolean(currentTrackName && fuzzyTitleMatch(track.name, currentTrackName));
-
+function Icon({ name }: { name: keyof typeof icons }) {
   return (
-    <main className={`kiosk ${controlsVisible || drawerOpen ? "controls-active" : "controls-hidden"}`}>
-      <section className="poster" aria-live="polite" style={posterStyle}>
-        <div className="art-wrap"><AlbumArt album={album} /></div>
-        <section className="album-info">
-          <div className="title-block"><h1>{album.name}</h1><p className="artist">{album.artists.map(a => a.name).join(", ")}</p></div>
-          <p className="album-meta">{year} <span>·</span> {detail}</p>
-        </section>
-        <section className="track-section">
-          <div className="track-heading"><span>TRACKS</span><span>{String(trackCount).padStart(2, "0")}</span></div>
-          {!tracks.length && mode === "live" && <p className="track-loading">{tracklistUnavailable ? "Tracklist temporarily unavailable. Retrying…" : "Loading tracklist…"}</p>}
-          <ol className="tracklist">{tracks.map((track, index) => <li className={playingTrack(track) ? "playing" : ""} key={`${track.id}-${index}`}><span className="track-number">{playingTrack(track) ? <span className="playing-glyph" aria-label="Currently playing"><i /><i /><i /></span> : String(track.track_number || index + 1).padStart(2, "0")}</span><span>{track.name}</span></li>)}</ol>
-        </section>
-      </section>
+    <svg
+      width="19"
+      height="19"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {name === "spotify" && <circle cx="12" cy="12" r="11.5" fill="#56de88" stroke="none" />}
+      <path d={icons[name]} stroke={name === "spotify" ? "#111" : undefined} />
+    </svg>
+  );
+}
+function Art({ album }: { album: SpotifyAlbum }) {
+  const [failed, setFailed] = useState(0);
+  const src = album.images?.[0]?.url;
+  if (!src || failed > 1)
+    return (
+      <div className="record">
+        <span>{album.artists[0]?.name}</span>
+      </div>
+    );
+  return (
+    <Image
+      className="cover-image"
+      src={src}
+      alt={album.name + " album cover"}
+      fill
+      unoptimized
+      loading="eager"
+      crossOrigin={failed ? undefined : "anonymous"}
+      onLoad={(e) => {
+        if (!failed) updateAccent(e.currentTarget);
+      }}
+      onError={() => setFailed(failed + 1)}
+    />
+  );
+}
+const pad = (value: number) => String(value).padStart(2, "0");
+const duration = (ms: number) => Math.floor(ms / 60000) + ":" + pad(Math.floor(ms / 1000) % 60);
+const Poster = memo(function Poster({
+  album,
+  live,
+}: {
+  album: SpotifyAlbum;
+  live: ReturnType<typeof usePlayback>;
+}) {
+  const tracks = album.tracks?.items || [];
+  const count = tracks.length || album.total_tracks;
+  const index = activeIndex(tracks, live?.track);
+  const rows = Math.max(1, Math.ceil(count / 2));
+  const style = {
+    "--rows": rows,
+    "--size": album.name.length > 32 ? ".63" : album.name.length > 18 ? ".8" : "1",
+  } as CSSProperties;
+  const list = useRef<HTMLOListElement>(null);
+  useEffect(() => {
+    const el = list.current;
+    if (!el) return;
+    const item = el.children[index] as HTMLElement | undefined;
+    el.scrollTop = item ? item.offsetTop - el.clientHeight / 2 + item.offsetHeight / 2 : 0;
+  }, [album.id, index]);
+  return (
+    <section className="poster" style={style}>
+      <div className="art-wrap">
+        <Art key={album.images?.[0]?.url || album.id} album={album} />
+      </div>
+      <div className="info">
+        <h1 aria-live="polite">{album.name}</h1>
+        <p className="artist" title={album.label}>
+          {album.artists.map((a) => a.name).join(", ")}
+        </p>
+        {!tracks.length && live && (
+          <p className="loading">
+            {live.track.name} · {live.unavailable ? "Tracklist unavailable" : "Loading tracks…"}
+          </p>
+        )}
+        <ol ref={list} className={"tracks " + (count <= 8 ? "short" : count > 24 ? "dense" : "")}>
+          {tracks.map((track, i) => (
+            <li key={track.id + "-" + i} aria-current={index === i ? "true" : undefined} title={track.name}>
+              {index === i ? (
+                <span className="bars" aria-label="Currently playing">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              ) : (
+                <span className="number">{pad(i + 1)}</span>
+              )}
+              <span className="song">{track.name}</span>
+              <span className="time">{track.duration_ms > 0 ? duration(track.duration_ms) : ""}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </section>
+  );
+});
 
-      <nav className="controls" aria-label="Display controls">
-        <button onClick={() => { setDrawerView("rotation"); setDrawerOpen(true); }} aria-label="Open rotation settings"><span>≡</span> ROTATION</button>
-        <button onClick={toggleConnection}><span className="spotify-glyph">●</span> {connected ? "DISCONNECT" : "CONNECT SPOTIFY"}</button>
-        <button className="icon-button" onClick={toggleFullscreen} aria-label="Toggle fullscreen">⛶</button>
+const builtins = new Map(defaultAlbums.map((a) => [a.id, a]));
+const intervals = new Map([
+  [15000, "15 seconds"],
+  [30000, "30 seconds"],
+  [60000, "1 minute"],
+  [120000, "2 minutes"],
+  [300000, "5 minutes"],
+  [600000, "10 minutes"],
+  [3600000, "1 hour"],
+  [10800000, "3 hours"],
+  [43200000, "12 hours"],
+  [86400000, "24 hours"],
+]);
+function Thumbnail({ item }: { item: SpotifyAlbum }) {
+  const src = (
+    item.images[0]?.url.startsWith("data:")
+      ? item.images[0]
+      : item.images[2] || item.images[1] || item.images[0]
+  )?.url;
+  return (
+    <span className="thumb">
+      {src ? (
+        <Image
+          src={src}
+          loading="lazy"
+          width={200}
+          height={200}
+          unoptimized
+          alt=""
+          onError={(e) => {
+            e.currentTarget.hidden = true;
+          }}
+        />
+      ) : (
+        "♪"
+      )}
+    </span>
+  );
+}
+export default function MusicPoster() {
+  const [config, setConfig] = useState<MusicFrameConfig | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [pinned, setPinned] = useState<SpotifyAlbum | null>(null);
+  const live = usePlayback(config, connected && !pinned, setConnected);
+  const [standby, setStandby] = useState(defaultAlbums[0]);
+  const [ids, setIds] = useState<string[]>([]);
+  const [ms, setMs] = useState(30000);
+  const [notice, setNotice] = useState("");
+  const [visible, setVisible] = useState(true);
+  const [view, setView] = useState<DrawerView | null>(null);
+  const [saved, setSaved] = useState<SpotifyAlbum[]>([]);
+  const [query, setQuery] = useState("");
+  const [term, setTerm] = useState("");
+  const [results, setResults] = useState<SpotifyAlbum[]>([]);
+  const [busy, setBusy] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const operation = useRef(0);
+  const queue = useRef<string[]>([]);
+  const generation = useRef(0);
+  const last = useRef("");
+  const auto = !live && !pinned;
+  const album = pinned || live?.album || standby;
+  useEffect(() => {
+    let attempts = 0;
+    let timer: number;
+    function initialize() {
+      if (!window.MUSIC_FRAME_CONFIG && attempts++ < 20) {
+        timer = window.setTimeout(initialize, 100);
+        return;
+      }
+      const cfg = getConfig();
+      let selected = cfg.standbyAlbumIds;
+      let delay = cfg.carouselIntervalMs;
+      try {
+        const stored = JSON.parse(localStorage.getItem(ALBUMS_KEY) || "null");
+        if (Array.isArray(stored)) selected = stored.filter((id) => typeof id === "string" && id);
+        const interval = Number(localStorage.getItem(INTERVAL_KEY));
+        if (interval >= 10000 && interval <= 2147483647) delay = interval;
+      } catch {
+        /* use config */
+      }
+      setIds([...new Set(selected)]);
+      setMs(Math.max(10000, delay));
+      setConfig(cfg);
+      completeSpotifyLogin(cfg)
+        .catch(() => setNotice("Spotify sign-in could not be completed."))
+        .finally(() => setConnected(isSpotifyConnected()));
+    }
+    timer = window.setTimeout(initialize, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
+  const advance = useCallback(async () => {
+    const request = ++generation.current;
+    if (!ids.length) {
+      setStandby(demoAlbum);
+      last.current = "";
+      return;
+    }
+    if (!queue.current.length) {
+      queue.current = shuffled(ids);
+      const q = queue.current;
+      if (q.length > 1 && q[0] === last.current) [q[0], q[1]] = [q[1], q[0]];
+    }
+    const id = queue.current.shift()!;
+    try {
+      let next = await loadCatalogAlbum(id);
+      if (!next && connected && config && !id.startsWith("mb:") && !id.startsWith("mbg:")) {
+        next = await getAlbum(id, config);
+        if (next) void cacheAlbum(next);
+      }
+      if (next && request === generation.current) {
+        last.current = id;
+        setStandby(next);
+      }
+    } catch {
+      /* keep the previous cover until the next rotation */
+    }
+  }, [ids, connected, config]);
+  useEffect(() => {
+    queue.current = [];
+    if (config && auto && !ids.includes(last.current)) void Promise.resolve().then(advance);
+    const guard = generation;
+    return () => {
+      guard.current++;
+    };
+  }, [advance, config, auto, ids]);
+  useEffect(() => {
+    if (!auto || !ids.length || (ids.length === 1 && standby.id === ids[0])) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void advance();
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [auto, ids, ms, advance, standby]);
+  useEffect(() => {
+    let timer: number;
+    function reveal() {
+      setVisible(true);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setVisible(false), 3000);
+    }
+    const events = ["pointermove", "pointerdown", "keydown"];
+    events.forEach((e) => window.addEventListener(e, reveal, { passive: true }));
+    reveal();
+    return () => {
+      events.forEach((e) => window.removeEventListener(e, reveal));
+      window.clearTimeout(timer);
+    };
+  }, [view]);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 5000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  useEffect(() => {
+    if (!view) return;
+    dialog.current?.showModal();
+    let disposed = false;
+    const custom = ids.filter((id) => !builtins.has(id));
+    Promise.all(custom.map(getCachedAlbum)).then((items) => {
+      if (!disposed) setSaved(items.filter((a): a is SpotifyAlbum => !!a));
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [view, ids]);
+  function switchView(next: DrawerView | null) {
+    operation.current++;
+    setBusy(false);
+    setTerm("");
+    setQuery("");
+    setResults([]);
+    setView(next);
+    if (!next) dialog.current?.close();
+  }
+  function save(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      setNotice("Storage unavailable. Changes will last for this session.");
+    }
+  }
+  function saveIds(next: string[]) {
+    setIds(next);
+    save(ALBUMS_KEY, JSON.stringify(next));
+  }
+  async function connect() {
+    if (!config) return;
+    if (connected) {
+      disconnectSpotify();
+      setConnected(false);
+    } else if (!config.spotifyClientId || config.spotifyClientId.includes("YOUR_"))
+      setNotice("Add your Spotify Client ID in public/config.js.");
+    else
+      try {
+        await beginSpotifyLogin(config);
+      } catch {
+        setNotice("Unable to start Spotify sign-in. Check browser storage and HTTPS.");
+      }
+  }
+  async function search(e: FormEvent) {
+    e.preventDefault();
+    if (view !== "rotation" || busy || !query.trim()) return;
+    const version = ++operation.current;
+    setBusy(true);
+    setTerm("");
+    setResults([]);
+    try {
+      const found = await searchCatalog(query);
+      if (version === operation.current) {
+        setResults(found);
+        setTerm(query.trim());
+      }
+    } catch {
+      if (version === operation.current) setNotice("Search unavailable.");
+    } finally {
+      if (version === operation.current) setBusy(false);
+    }
+  }
+  async function choose(item: SpotifyAlbum, action: "pin" | "add") {
+    if (busy) return;
+    const version = ++operation.current;
+    setBusy(true);
+    try {
+      const full = item.tracks?.items.length ? item : await loadCatalogAlbum(item.id);
+      if (version !== operation.current) return;
+      if (!full?.tracks.items.length) throw new Error();
+      if (action === "pin") {
+        setPinned(full);
+        switchView(null);
+      } else if (ids.includes(full.id)) setNotice("Already in rotation.");
+      else {
+        saveIds([...ids, full.id]);
+        switchView("rotation");
+        setNotice(full.name + " added.");
+      }
+    } catch {
+      if (version === operation.current) setNotice("Couldn’t load this album.");
+    } finally {
+      if (version === operation.current) setBusy(false);
+    }
+  }
+  const message = notice && (
+    <button className="notice" onClick={() => setNotice("")}>
+      <span role="status">{notice}</span>
+      <Icon name="close" />
+    </button>
+  );
+  const library = new Map(saved.map((a) => [a.id, a] as const));
+  if (standby.id !== "demo") library.set(standby.id, standby);
+  const lookup = (id: string) => builtins.get(id) || library.get(id);
+  const matching = view
+    ? ids.filter((id) => {
+        const a = lookup(id);
+        return (
+          !query.trim() ||
+          [a?.name, ...(a?.artists.map((t) => t.name) || [])]
+            .join(" ")
+            .toLowerCase()
+            .includes(query.trim().toLowerCase())
+        );
+      })
+    : [];
+  return (
+    <main className={"kiosk " + (!visible && !view ? "idle" : "")}>
+      <Poster album={album} live={live} />
+      <nav aria-label="Display controls">
+        <button onClick={() => switchView("rotation")} aria-label="Open rotation settings">
+          <Icon name="rotation" />
+          Rotation
+        </button>
+        {pinned ? (
+          <button onClick={() => setPinned(null)}>Resume</button>
+        ) : auto && ids.length > 1 ? (
+          <button onClick={advance} aria-label="Next album">
+            <Icon name="next" />
+          </button>
+        ) : null}
+        <button onClick={connect}>
+          <Icon name="spotify" />
+          {connected ? "Disconnect" : "Connect Spotify"}
+        </button>
+        <button
+          aria-label="Toggle fullscreen"
+          onClick={async () => {
+            try {
+              if (document.fullscreenElement) await document.exitFullscreen();
+              else await document.documentElement.requestFullscreen();
+            } catch {
+              setNotice("Fullscreen unavailable. On iPhone, add this site to your Home Screen.");
+            }
+          }}
+        >
+          <Icon name="fullscreen" />
+        </button>
       </nav>
-
-      {notice && <button className="notice" onClick={() => setNotice("")}>{notice} <span>×</span></button>}
-      <button className={`drawer-backdrop ${drawerOpen ? "open" : ""}`} onClick={() => setDrawerOpen(false)} aria-label="Close album selector" />
-      <aside className={`drawer ${drawerOpen ? "open" : ""}`} aria-hidden={!drawerOpen}>
-        <div className="drawer-head"><div><p className="eyebrow">DISPLAY LIBRARY</p><h2>{drawerView === "rotation" ? "Album rotation" : "Pin an album"}</h2></div><button className="close" onClick={() => setDrawerOpen(false)} aria-label="Close selector">×</button></div>
-        <div className="drawer-tabs"><button className={drawerView === "rotation" ? "active" : ""} onClick={() => { setDrawerView("rotation"); setQuery(""); setLastSearch(""); setResults([]); }}>Rotation</button><button className={drawerView === "pin" ? "active" : ""} onClick={() => { setDrawerView("pin"); setQuery(""); setLastSearch(""); setResults([]); }}>Manual pin</button></div>
-        {drawerView === "rotation" && <div className="frequency"><label htmlFor="rotation-frequency">Change album every</label><select id="rotation-frequency" value={rotationMs} onChange={event => changeRotation(Number(event.target.value))}><option value={15000}>15 seconds</option><option value={30000}>30 seconds</option><option value={60000}>1 minute</option><option value={120000}>2 minutes</option><option value={300000}>5 minutes</option><option value={600000}>10 minutes</option><option value={3600000}>1 hour</option><option value={10800000}>3 hours</option><option value={43200000}>12 hours</option><option value={86400000}>24 hours</option></select></div>}
-        {drawerView === "rotation" && <div className="rotation-list">{standbyAlbums.length ? standbyAlbums.map(item => <div className="rotation-item" key={item.id}><span className="result-art">{item.images?.[0]?.url && <Image src={(item.images[2] || item.images[1] || item.images[0]).url} alt="" width={54} height={54} unoptimized />}</span><span><strong>{item.name}</strong><small>{item.artists.map(a => a.name).join(", ")}</small></span><button onClick={() => removeFromRotation(item.id)} aria-label={`Remove ${item.name} from rotation`}>×</button></div>) : <p className="empty">Your rotation is empty. Add an album below.</p>}</div>}
-        <form className="search" onSubmit={submitSearch}><span aria-hidden="true">⌕</span><input aria-label="Search albums" value={query} onChange={e => setQuery(e.target.value)} placeholder={drawerView === "rotation" ? "Add an album or artist…" : "Search albums to pin…"} /><button type="submit" disabled={searching || !query.trim()}>Search</button></form>
-        {drawerView === "pin" && isPinned && <button className="resume" onClick={resumeAuto}>Resume automatic display <span>→</span></button>}
-        {drawerView === "rotation" && <button className="resume" onClick={useDefaultRotation}>Use built-in collection ({defaultAlbumIds.length}) <span>↻</span></button>}
-        <div className="results">
-          {searching && <p className="empty">Searching the shelves…</p>}
-          {!searching && !lastSearch && drawerView === "pin" && <p className="empty">Search by album or artist, then pin a record to keep it on screen.</p>}
-          {!searching && lastSearch && !results.length && <p className="empty">No albums found for “{lastSearch}”.</p>}
-          {results.map(item => <button className="result" key={item.id} onClick={async () => { if (drawerView === "rotation") { await addToRotation(item); return; } setSearching(true); try { const full = await loadCatalogAlbum(item.id); if (full) pinAlbum(full); else setNotice("That album could not be loaded."); } catch { setNotice("That album could not be loaded. Please try again."); } finally { setSearching(false); } }}><span className="result-art">{item.images?.[1]?.url ? <Image src={item.images[1].url} alt="" width={54} height={54} unoptimized /> : "♪"}</span><span><strong>{item.name}</strong><small>{item.artists.map(a => a.name).join(", ")} · {item.release_date?.slice(0,4)}</small></span><b>＋</b></button>)}
-        </div>
-        <footer className="drawer-footer"><span className={`signal ${connected ? "live" : "standby"}`} /> ALBUM LIBRARY WORKS OFFLINE · {connected ? "SPOTIFY CONNECTED" : "SPOTIFY NOT CONNECTED"}</footer>
-      </aside>
+      {!view && message}
+      <dialog
+        ref={dialog}
+        aria-labelledby="heading"
+        onCancel={() => switchView(null)}
+        onPointerDown={(e) => {
+          if (e.target === dialog.current) switchView(null);
+        }}
+      >
+        {view && (
+          <div className="panel">
+            <div className="head">
+              <h2 id="heading">Rotation</h2>
+              <label className="interval">
+                <Icon name="clock" />
+                <select
+                  aria-label="Change album every"
+                  value={ms}
+                  onChange={(e) => {
+                    setMs(Number(e.target.value));
+                    save(INTERVAL_KEY, e.target.value);
+                  }}
+                >
+                  {!intervals.has(ms) && <option value={ms}>{ms / 1000} seconds</option>}
+                  {[...intervals].map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="edit"
+                disabled={busy}
+                aria-pressed={view === "edit"}
+                onClick={() => switchView(view === "edit" ? "rotation" : "edit")}
+              >
+                {view === "edit" ? "Done" : "Edit"}
+              </button>
+              <button className="dismiss" aria-label="Close rotation" onClick={() => switchView(null)}>
+                <Icon name="close" />
+              </button>
+            </div>
+            <div className="tools">
+              <form onSubmit={search}>
+                <Icon name="search" />
+                <input
+                  type="search"
+                  aria-label="Search albums"
+                  placeholder="Album or artist"
+                  value={query}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setTerm("");
+                    setResults([]);
+                  }}
+                />
+                {view === "rotation" && query.trim() && <button disabled={busy}>Search online</button>}
+              </form>
+              {view === "edit" ? (
+                <button
+                  className="restore"
+                  onClick={() => {
+                    if (window.confirm("Replace your rotation with the built-in collection?")) {
+                      saveIds([...defaultAlbumIds]);
+                      switchView("rotation");
+                    }
+                  }}
+                >
+                  Restore defaults
+                </button>
+              ) : (
+                pinned && (
+                  <button
+                    onClick={() => {
+                      setPinned(null);
+                      switchView(null);
+                    }}
+                  >
+                    Resume
+                  </button>
+                )
+              )}
+            </div>
+            <div className="scroll" key={term + view}>
+              {busy ? (
+                <p role="status">Loading…</p>
+              ) : (
+                <>
+                  {!(term ? results : matching).length && <p>{query ? "No matches" : "Rotation is empty"}</p>}
+                  <div className="shelf">
+                    {(term ? results.map((a) => a.id) : matching).map((id, index) => {
+                      const item = term ? results[index] : lookup(id);
+                      const name = item?.name || id;
+                      const artist = item?.artists.map((a) => a.name).join(", ");
+                      const editing = view === "edit";
+                      const isPinned = pinned?.id === id;
+                      const action = editing ? "Remove" : isPinned ? "Unpin" : "Pin";
+                      return (
+                        <div className="album-tile" key={id}>
+                          <button
+                            className="cover-choice"
+                            title={action + " " + name}
+                            aria-label={action + " " + name + (artist ? " by " + artist : "")}
+                            disabled={!editing && !item}
+                            onClick={() => {
+                              if (editing) saveIds(ids.filter((key) => key !== id));
+                              else if (isPinned) {
+                                setPinned(null);
+                                switchView(null);
+                              } else if (item) void choose(item, "pin");
+                            }}
+                          >
+                            {item ? <Thumbnail item={item} /> : <span className="thumb">♪</span>}
+                            <span className={"tile-icon " + (editing ? "minus" : isPinned ? "fixed" : "")}>
+                              <Icon name={editing ? "remove" : "pin"} />
+                            </span>
+                            <strong>{name}</strong>
+                            <small>{artist || "Unavailable"}</small>
+                          </button>
+                          {term && item && !ids.includes(id) && (
+                            <button
+                              className="add"
+                              title="Add to rotation"
+                              aria-label={"Add " + name + " to rotation"}
+                              onClick={() => choose(item, "add")}
+                            >
+                              <Icon name="add" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+            {message}
+          </div>
+        )}
+      </dialog>
     </main>
   );
 }

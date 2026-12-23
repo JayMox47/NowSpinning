@@ -5,7 +5,7 @@ A fullscreen, single-page album-poster display for a digital frame or kiosk. It 
 ## Features
 
 - Spotify Authorization Code flow with PKCE; no client secret or backend required
-- Five-second currently-playing polling and 30-second standby carousel
+- Five-second minimum playback interval and a 30-second default standby carousel. Hidden tabs, offline devices and pinned displays suspend playback polling. Errors increase the delay, and Spotify rate limits apply to album requests too.
 - Manual search and pin mode
 - Automatic access-token refresh with device-local token storage
 - Dominant cover-color ambient background
@@ -64,7 +64,7 @@ npm install
 npm run dev
 ```
 
-Open the local URL, choose **Connect Spotify**, and approve access. Use **Select album** for search/pin mode and the expand icon for fullscreen.
+Open the local URL, choose **Connect Spotify**, and approve access. Open **Rotation** and select a cover to pin it. Use **Edit** to remove albums. Typing filters saved albums. **Search online** searches MusicBrainz. Select a result to pin it or use **+** to add it to rotation.
 
 ## 4. Build and host
 
@@ -74,13 +74,15 @@ npm run build
 
 Deploy the generated project to any compatible static/edge host. After deployment, add the production URL to Spotify's Redirect URIs and make sure `public/config.js` resolves to that same URL. HTTPS is required by Spotify for non-loopback production redirect URIs.
 
+Netlify uses `npm run build:netlify` and publishes `netlify-dist/`. Run `npm run typecheck:netlify` and `npm run lint` for static checks. `npm test` builds the worker and runs the full test suite with mocked Spotify responses.
+
 ## Kiosk notes
 
 ### Built-in rotation
 
 The 53 selected albums are bundled in `app/default-albums.json`, including tracklists.
 New devices use this collection automatically. Existing devices keep their saved list;
-choose **Rotation → Use built-in collection (53)** to replace it with the preset.
+choose **Rotation → Edit → Restore defaults** to replace it with the preset.
 Adding/removing albums and changing shuffle frequency still saves per device.
 Omit `standbyAlbumIds` in `public/config.js` to use the built-in defaults, or supply an
 array for a custom default list. An intentionally empty saved rotation remains empty.
@@ -92,6 +94,6 @@ and cache artwork. They are not run in the browser or during deployment.
 
 - Sign into Spotify once on the frame; tokens are stored only in that browser's `localStorage`.
 - Browser privacy cleanup, site-data clearing, or changing the origin will require reconnecting.
-- If Spotify is paused, unreachable, or signed out, the display continues in standby mode.
+- If Spotify is paused, offline, or signed out, the display continues in standby mode. A temporary API failure keeps the current album visible until three consecutive failures. Covers become available offline after they have been cached.
 - Browsers generally require a user gesture to enter fullscreen, so use the fullscreen button once after startup.
 - For unattended launch, use the browser's own kiosk/fullscreen startup flags and disable sleep at the operating-system level.

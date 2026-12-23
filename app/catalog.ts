@@ -2,7 +2,7 @@ import type { SpotifyAlbum, SpotifyTrack } from "./spotify";
 import builtInAlbums from "./default-albums.json";
 
 export const defaultAlbums: SpotifyAlbum[] = builtInAlbums;
-export const defaultAlbumIds = defaultAlbums.map(album => album.id);
+export const defaultAlbumIds = defaultAlbums.map((album) => album.id);
 
 const DB_NAME = "music-frame.catalog";
 const STORE = "albums";
@@ -27,7 +27,17 @@ type MusicBrainzRelease = {
   "artist-credit"?: MusicBrainzArtistCredit[];
   "release-group"?: { id: string; "primary-type"?: string };
   "label-info"?: { label?: { name?: string } }[];
-  media?: { position?: number; tracks?: { id?: string; title: string; number?: string; position?: number; length?: number; recording?: { id?: string; title?: string } }[] }[];
+  media?: {
+    position?: number;
+    tracks?: {
+      id?: string;
+      title: string;
+      number?: string;
+      position?: number;
+      length?: number;
+      recording?: { id?: string; title?: string };
+    }[];
+  }[];
 };
 
 export type CatalogAlbum = SpotifyAlbum & {
@@ -35,14 +45,34 @@ export type CatalogAlbum = SpotifyAlbum & {
   spotifyAlbumId?: string;
 };
 
-const openDb = () => new Promise<IDBDatabase>((resolve, reject) => {
-  const request = indexedDB.open(DB_NAME, DB_VERSION);
-  request.onupgradeneeded = () => {
-    if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE, { keyPath: "id" });
-  };
-  request.onsuccess = () => resolve(request.result);
-  request.onerror = () => reject(request.error);
-});
+let connection: Promise<IDBDatabase> | undefined;
+function openDb() {
+  connection ??= connect().catch((error) => {
+    connection = undefined;
+    throw error;
+  });
+  return connection;
+}
+const connect = () =>
+  new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE))
+        request.result.createObjectStore(STORE, { keyPath: "id" });
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => {
+        db.close();
+        connection = undefined;
+      };
+      db.onclose = () => {
+        connection = undefined;
+      };
+      resolve(db);
+    };
+    request.onerror = () => reject(request.error);
+  });
 
 export async function cacheAlbum(album: CatalogAlbum) {
   try {
@@ -53,8 +83,9 @@ export async function cacheAlbum(album: CatalogAlbum) {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    db.close();
-  } catch { /* IndexedDB may be unavailable in private browsing. */ }
+  } catch {
+    /* IndexedDB may be unavailable in private browsing. */
+  }
   return album;
 }
 
@@ -62,7 +93,7 @@ async function cacheCover(album: CatalogAlbum) {
   const url = album.images?.[0]?.url;
   if (!url || url.startsWith("data:")) return album;
   try {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(10000) });
     if (!response.ok) return album;
     const blob = await response.blob();
     if (blob.size > 8_000_000) return album;
@@ -73,7 +104,9 @@ async function cacheCover(album: CatalogAlbum) {
       reader.readAsDataURL(blob);
     });
     return { ...album, images: [{ url: dataUrl, width: 1200, height: 1200 }, ...album.images.slice(1)] };
-  } catch { return album; }
+  } catch {
+    return album;
+  }
 }
 
 export async function getCachedAlbum(id: string): Promise<CatalogAlbum | null> {
@@ -84,56 +117,78 @@ export async function getCachedAlbum(id: string): Promise<CatalogAlbum | null> {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    db.close();
     return result || null;
-  } catch { return null; }
+  } catch {
+    return null;
+  }
 }
 
 export async function getCachedAlbums(ids: string[]) {
-  return (await Promise.all(ids.map(getCachedAlbum))).filter((album): album is CatalogAlbum => Boolean(album));
+  return (await Promise.all(ids.map(getCachedAlbum))).filter((album): album is CatalogAlbum =>
+    Boolean(album),
+  );
 }
 
 async function musicBrainz<T>(path: string): Promise<T> {
   let releaseQueue!: () => void;
   const previous = requestChain;
-  requestChain = new Promise<void>(resolve => { releaseQueue = resolve; });
+  requestChain = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
   await previous;
   const wait = Math.max(0, nextRequestAt - Date.now());
-  if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+  if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
   nextRequestAt = Date.now() + 1100;
   try {
-    const response = await fetch(`https://musicbrainz.org/ws/2${path}${path.includes("?") ? "&" : "?"}fmt=json`, {
-      headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(12000),
-    });
+    const response = await fetch(
+      `https://musicbrainz.org/ws/2${path}${path.includes("?") ? "&" : "?"}fmt=json`,
+      {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(12000),
+      },
+    );
+    if (response.status === 429 || response.status === 503) {
+      nextRequestAt = Date.now() + Math.max(1, Number(response.headers.get("Retry-After")) || 30) * 1000;
+    }
     if (!response.ok) throw new Error(`MusicBrainz error ${response.status}`);
     return response.json();
-  } finally { releaseQueue(); }
+  } finally {
+    releaseQueue();
+  }
 }
 
-const artists = (release: MusicBrainzRelease) => release["artist-credit"]?.map(artist => ({ name: artist.name })) || [{ name: "Unknown artist" }];
-const groupArtists = (group: MusicBrainzReleaseGroup) => group["artist-credit"]?.map(artist => ({ name: artist.name })) || [{ name: "Unknown artist" }];
+const artists = (release: MusicBrainzRelease) =>
+  release["artist-credit"]?.map((artist) => ({ name: artist.name })) || [{ name: "Unknown artist" }];
+const groupArtists = (group: MusicBrainzReleaseGroup) =>
+  group["artist-credit"]?.map((artist) => ({ name: artist.name })) || [{ name: "Unknown artist" }];
 const artworkUrl = (release: MusicBrainzRelease, size: 250 | 1200) => {
   const groupId = release["release-group"]?.id;
-  return groupId ? `https://coverartarchive.org/release-group/${groupId}/front-${size}` : `https://coverartarchive.org/release/${release.id}/front-${size}`;
+  return groupId
+    ? `https://coverartarchive.org/release-group/${groupId}/front-${size}`
+    : `https://coverartarchive.org/release/${release.id}/front-${size}`;
 };
 
 function toAlbum(release: MusicBrainzRelease, full = false): CatalogAlbum {
-  const tracks: SpotifyTrack[] = (release.media || []).flatMap((medium, mediumIndex) => (medium.tracks || []).map((track, index) => ({
-    id: track.recording?.id || track.id || `${release.id}-${mediumIndex}-${index}`,
-    name: track.title || track.recording?.title || `Track ${index + 1}`,
-    track_number: track.position || Number.parseInt(track.number || "", 10) || index + 1,
-    disc_number: medium.position || mediumIndex + 1,
-    duration_ms: track.length || 0,
-  })));
+  const tracks: SpotifyTrack[] = (release.media || []).flatMap((medium, mediumIndex) =>
+    (medium.tracks || []).map((track, index) => ({
+      id: track.recording?.id || track.id || `${release.id}-${mediumIndex}-${index}`,
+      name: track.title || track.recording?.title || `Track ${index + 1}`,
+      track_number: track.position || Number.parseInt(track.number || "", 10) || index + 1,
+      disc_number: medium.position || mediumIndex + 1,
+      duration_ms: track.length || 0,
+    })),
+  );
   return {
     id: `mb:${release.id}`,
     name: release.title,
     album_type: release["release-group"]?.["primary-type"] || "Album",
     artists: artists(release),
-    images: [{ url: artworkUrl(release, 1200), width: 1200, height: 1200 }, { url: artworkUrl(release, 250), width: 250, height: 250 }],
+    images: [
+      { url: artworkUrl(release, 1200), width: 1200, height: 1200 },
+      { url: artworkUrl(release, 250), width: 250, height: 250 },
+    ],
     release_date: release.date || "",
-    label: release["label-info"]?.find(item => item.label?.name)?.label?.name,
+    label: release["label-info"]?.find((item) => item.label?.name)?.label?.name,
     genres: [],
     total_tracks: tracks.length,
     tracks: { items: tracks },
@@ -144,17 +199,23 @@ function toAlbum(release: MusicBrainzRelease, full = false): CatalogAlbum {
 
 export async function searchCatalog(query: string): Promise<CatalogAlbum[]> {
   if (!query.trim()) return [];
-  const data = await musicBrainz<{ "release-groups"?: MusicBrainzReleaseGroup[] }>(`/release-group/?query=${encodeURIComponent(query.trim())}&limit=25`);
+  const data = await musicBrainz<{ "release-groups"?: MusicBrainzReleaseGroup[] }>(
+    `/release-group/?query=${encodeURIComponent(query.trim())}&limit=25`,
+  );
   return (data["release-groups"] || [])
     .sort((a, b) => (b.score || 0) - (a.score || 0))
     .slice(0, 20)
-    .map(group => ({
+    .map((group) => ({
       id: `mbg:${group.id}`,
       name: group.title,
       album_type: group["primary-type"] || "Album",
       artists: groupArtists(group),
       images: [
-        { url: `https://coverartarchive.org/release-group/${group.id}/front-1200`, width: 1200, height: 1200 },
+        {
+          url: `https://coverartarchive.org/release-group/${group.id}/front-1200`,
+          width: 1200,
+          height: 1200,
+        },
         { url: `https://coverartarchive.org/release-group/${group.id}/front-250`, width: 250, height: 250 },
       ],
       release_date: group["first-release-date"] || "",
@@ -165,47 +226,57 @@ export async function searchCatalog(query: string): Promise<CatalogAlbum[]> {
     }));
 }
 
-export async function loadCatalogAlbum(id: string, options: { cacheArtwork?: boolean } = {}): Promise<CatalogAlbum | null> {
-  const builtIn = defaultAlbums.find(album => album.id === id);
+const pending = new Map<string, Promise<CatalogAlbum | null>>();
+export function loadCatalogAlbum(id: string, options: { cacheArtwork?: boolean } = {}) {
+  const active = pending.get(id);
+  if (active) return active;
+  const request = resolveAlbum(id, options).finally(() => pending.delete(id));
+  pending.set(id, request);
+  return request;
+}
+
+async function resolveAlbum(
+  id: string,
+  options: { cacheArtwork?: boolean } = {},
+): Promise<CatalogAlbum | null> {
+  const builtIn = defaultAlbums.find((album) => album.id === id);
   if (builtIn) return builtIn;
   const cached = await getCachedAlbum(id);
   if (cached?.tracks.items.length) return cached;
   if (id.startsWith("mbg:")) {
     const groupId = id.slice(4);
-    const releases = await musicBrainz<{ releases?: MusicBrainzRelease[] }>(`/release/?release-group=${encodeURIComponent(groupId)}&status=official&limit=25`);
-    const release = (releases.releases || []).find(item => item.country === "US") || releases.releases?.[0];
+    const releases = await musicBrainz<{ releases?: MusicBrainzRelease[] }>(
+      `/release/?release-group=${encodeURIComponent(groupId)}&status=official&limit=25`,
+    );
+    const release = (releases.releases || []).find((item) => item.country === "US") || releases.releases?.[0];
     if (!release) return null;
     return loadCatalogAlbum(`mb:${release.id}`, options);
   }
   if (!id.startsWith("mb:")) return cached;
   const releaseId = id.slice(3);
-  const release = await musicBrainz<MusicBrainzRelease>(`/release/${encodeURIComponent(releaseId)}?inc=recordings+artists+labels+release-groups`);
+  const release = await musicBrainz<MusicBrainzRelease>(
+    `/release/${encodeURIComponent(releaseId)}?inc=recordings+artists+labels+release-groups`,
+  );
   const album = toAlbum(release, true);
   return cacheAlbum(options.cacheArtwork === false ? album : await cacheCover(album));
 }
 
-export async function resolveCurrentlyPlaying(name: string, artist: string, spotifyAlbumId: string) {
-  const cached = (await getCachedAlbumsFromDatabase()).find(album => album.spotifyAlbumId === spotifyAlbumId);
-  if (cached) return cached;
-  let results = await searchCatalog(`releasegroup:${JSON.stringify(name)} AND artist:${JSON.stringify(artist)}`);
+export async function resolveCurrentlyPlaying(name: string, artist: string) {
+  const local = defaultAlbums.find(
+    (album) =>
+      album.name.toLowerCase() === name.toLowerCase() &&
+      album.artists[0]?.name.toLowerCase() === artist.toLowerCase(),
+  );
+  if (local) return local;
+  let results = await searchCatalog(
+    `releasegroup:${JSON.stringify(name)} AND artist:${JSON.stringify(artist)}`,
+  );
   if (!results.length) results = await searchCatalog(`${name} ${artist}`);
-  const match = results[0];
+  const match = results.find(
+    (result) =>
+      result.artists.some((credit) => credit.name.toLowerCase() === artist.toLowerCase()) &&
+      result.name.toLowerCase() === name.toLowerCase(),
+  );
   if (!match) return null;
-  const full = await loadCatalogAlbum(match.id, { cacheArtwork: false });
-  if (!full) return null;
-  full.spotifyAlbumId = spotifyAlbumId;
-  return cacheAlbum(full);
-}
-
-async function getCachedAlbumsFromDatabase(): Promise<CatalogAlbum[]> {
-  try {
-    const db = await openDb();
-    const result = await new Promise<CatalogAlbum[]>((resolve, reject) => {
-      const request = db.transaction(STORE).objectStore(STORE).getAll();
-      request.onsuccess = () => resolve(request.result || []);
-      request.onerror = () => reject(request.error);
-    });
-    db.close();
-    return result;
-  } catch { return []; }
+  return loadCatalogAlbum(match.id, { cacheArtwork: false });
 }

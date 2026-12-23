@@ -13,6 +13,7 @@ import {
 } from "./spotify";
 import {
   cacheAlbum,
+  CatalogError,
   defaultAlbumIds,
   loadCatalogAlbum,
   defaultAlbums,
@@ -407,8 +408,20 @@ export default function MusicPoster() {
         setResults(found);
         setTerm(query.trim());
       }
-    } catch {
-      if (version === operation.current) setNotice("Search unavailable.");
+    } catch (error) {
+      if (version !== operation.current) return;
+      const status = error instanceof CatalogError ? error.status : 0;
+      setNotice(
+        !navigator.onLine
+          ? "Offline. Search saved albums."
+          : status === 429 || status === 503
+            ? "MusicBrainz is busy. Try again shortly."
+            : status === 400
+              ? "Try a shorter or simpler search."
+              : status
+                ? "MusicBrainz search failed (" + status + ")."
+                : "Couldn’t reach MusicBrainz.",
+      );
     } finally {
       if (version === operation.current) setBusy(false);
     }

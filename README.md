@@ -74,6 +74,8 @@ npm run build
 
 Deploy the generated project to any compatible static/edge host. After deployment, add the production URL to Spotify's Redirect URIs and make sure `public/config.js` resolves to that same URL. HTTPS is required by Spotify for non-loopback production redirect URIs.
 
+Netlify routes album searches and release lookups through `netlify/functions/musicbrainz.mjs`. The function identifies the app to MusicBrainz and caches successful responses. Spotify is never used for online search. Local Vite development calls MusicBrainz directly.
+
 Netlify uses `npm run build:netlify` and publishes `netlify-dist/`. Run `npm run typecheck:netlify` and `npm run lint` for static checks. `npm test` builds the worker and runs the full test suite with mocked Spotify responses.
 
 ## Kiosk notes

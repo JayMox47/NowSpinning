@@ -4,10 +4,19 @@ import builtInAlbums from "./default-albums.json";
 export const defaultAlbums: SpotifyAlbum[] = builtInAlbums;
 export const defaultAlbumIds = defaultAlbums.map((album) => album.id);
 
+declare const __NETLIFY_CATALOG__: boolean;
 const DB_NAME = "music-frame.catalog";
 const STORE = "albums";
 const DB_VERSION = 1;
 let nextRequestAt = 0;
+let blockedUntil = 0;
+const searches = new Map<string, { expires: number; results: CatalogAlbum[] }>();
+export class CatalogError extends Error {
+  constructor(public status: number) {
+    super("MusicBrainz error " + status);
+  }
+}
+
 let requestChain = Promise.resolve();
 
 type MusicBrainzArtistCredit = { name: string };
@@ -136,23 +145,26 @@ async function musicBrainz<T>(path: string): Promise<T> {
     releaseQueue = resolve;
   });
   await previous;
-  const wait = Math.max(0, nextRequestAt - Date.now());
-  if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
-  nextRequestAt = Date.now() + 1100;
   try {
-    const response = await fetch(
-      `https://musicbrainz.org/ws/2${path}${path.includes("?") ? "&" : "?"}fmt=json`,
-      {
-        headers: { Accept: "application/json" },
-        signal: AbortSignal.timeout(12000),
-      },
-    );
+    if (Date.now() < blockedUntil) throw new CatalogError(429);
+    const wait = Math.max(0, nextRequestAt - Date.now());
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+
+    const url =
+      typeof __NETLIFY_CATALOG__ !== "undefined" && __NETLIFY_CATALOG__
+        ? "/.netlify/functions/musicbrainz?path=" + encodeURIComponent(path)
+        : `https://musicbrainz.org/ws/2${path}${path.includes("?") ? "&" : "?"}fmt=json`;
+    const response = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(12000),
+    });
     if (response.status === 429 || response.status === 503) {
-      nextRequestAt = Date.now() + Math.max(1, Number(response.headers.get("Retry-After")) || 30) * 1000;
+      blockedUntil = Date.now() + Math.max(1, Number(response.headers.get("Retry-After")) || 30) * 1000;
     }
-    if (!response.ok) throw new Error(`MusicBrainz error ${response.status}`);
+    if (!response.ok) throw new CatalogError(response.status);
     return response.json();
   } finally {
+    nextRequestAt = Date.now() + 1100;
     releaseQueue();
   }
 }
@@ -198,11 +210,15 @@ function toAlbum(release: MusicBrainzRelease, full = false): CatalogAlbum {
 }
 
 export async function searchCatalog(query: string): Promise<CatalogAlbum[]> {
-  if (!query.trim()) return [];
+  const key = query.trim();
+  if (!key) return [];
+  const cached = searches.get(key);
+  if (cached && cached.expires > Date.now()) return cached.results;
   const data = await musicBrainz<{ "release-groups"?: MusicBrainzReleaseGroup[] }>(
-    `/release-group/?query=${encodeURIComponent(query.trim())}&limit=25`,
+    `/release-group?query=${encodeURIComponent(query.trim())}&limit=25`,
   );
-  return (data["release-groups"] || [])
+  if (!Array.isArray(data["release-groups"])) throw new CatalogError(502);
+  const results = data["release-groups"]
     .sort((a, b) => (b.score || 0) - (a.score || 0))
     .slice(0, 20)
     .map((group) => ({
@@ -224,6 +240,9 @@ export async function searchCatalog(query: string): Promise<CatalogAlbum[]> {
       tracks: { items: [] },
       catalogSource: "musicbrainz" as const,
     }));
+  if (searches.size >= 20) searches.delete(searches.keys().next().value!);
+  searches.set(key, { expires: Date.now() + 300000, results });
+  return results;
 }
 
 const pending = new Map<string, Promise<CatalogAlbum | null>>();
@@ -246,7 +265,7 @@ async function resolveAlbum(
   if (id.startsWith("mbg:")) {
     const groupId = id.slice(4);
     const releases = await musicBrainz<{ releases?: MusicBrainzRelease[] }>(
-      `/release/?release-group=${encodeURIComponent(groupId)}&status=official&limit=25`,
+      `/release?release-group=${encodeURIComponent(groupId)}&status=official&limit=25`,
     );
     const release = (releases.releases || []).find((item) => item.country === "US") || releases.releases?.[0];
     if (!release) return null;

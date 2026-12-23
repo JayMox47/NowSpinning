@@ -18,7 +18,8 @@ import {
   loadCatalogAlbum,
   defaultAlbums,
   getCachedAlbum,
-  searchCatalog,
+  searchRotation,
+  loadSelection,
 } from "./catalog";
 import { usePlayback } from "./usePlayback";
 import { coverColors } from "./cover-colors";
@@ -162,7 +163,18 @@ const Poster = memo(function Poster({
   return (
     <section className="poster" style={style}>
       <div className="art-wrap">
-        <Art key={album.images?.[0]?.url || album.id} album={album} />
+        {album.id.startsWith("itunes:") ? (
+          <a
+            href={"https://music.apple.com/us/album/" + album.id.slice(7)}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={"View " + album.name + " on Apple Music"}
+          >
+            <Art key={album.id} album={album} />
+          </a>
+        ) : (
+          <Art key={album.images?.[0]?.url || album.id} album={album} />
+        )}
       </div>
       <div className="info">
         <h1 aria-live="polite">{album.name}</h1>
@@ -248,6 +260,7 @@ export default function MusicPoster() {
   const [view, setView] = useState<DrawerView | null>(null);
   const [saved, setSaved] = useState<SpotifyAlbum[]>([]);
   const [query, setQuery] = useState("");
+  const [searchError, setSearchError] = useState("");
   const [term, setTerm] = useState("");
   const [results, setResults] = useState<SpotifyAlbum[]>([]);
   const [busy, setBusy] = useState(false);
@@ -302,7 +315,7 @@ export default function MusicPoster() {
     const id = queue.current.shift()!;
     try {
       let next = await loadCatalogAlbum(id);
-      if (!next && connected && config && !id.startsWith("mb:") && !id.startsWith("mbg:")) {
+      if (!next && connected && config && !id.includes(":")) {
         next = await getAlbum(id, config);
         if (next) void cacheAlbum(next);
       }
@@ -364,6 +377,7 @@ export default function MusicPoster() {
   function switchView(next: DrawerView | null) {
     operation.current++;
     setBusy(false);
+    setSearchError("");
     setTerm("");
     setQuery("");
     setResults([]);
@@ -400,10 +414,11 @@ export default function MusicPoster() {
     if (view !== "rotation" || busy || !query.trim()) return;
     const version = ++operation.current;
     setBusy(true);
+    setSearchError("");
     setTerm("");
     setResults([]);
     try {
-      const found = await searchCatalog(query);
+      const found = await searchRotation(query);
       if (version === operation.current) {
         setResults(found);
         setTerm(query.trim());
@@ -411,16 +426,14 @@ export default function MusicPoster() {
     } catch (error) {
       if (version !== operation.current) return;
       const status = error instanceof CatalogError ? error.status : 0;
-      setNotice(
+      setSearchError(
         !navigator.onLine
-          ? "Offline. Search saved albums."
-          : status === 429 || status === 503
-            ? "MusicBrainz is busy. Try again shortly."
-            : status === 400
-              ? "Try a shorter or simpler search."
-              : status
-                ? "MusicBrainz search failed (" + status + ")."
-                : "Couldn’t reach MusicBrainz.",
+          ? "Offline"
+          : status === 400
+            ? "Try a shorter search."
+            : status === 429 || status === 503
+              ? "Search temporarily limited."
+              : "Online search failed.",
       );
     } finally {
       if (version === operation.current) setBusy(false);
@@ -431,7 +444,7 @@ export default function MusicPoster() {
     const version = ++operation.current;
     setBusy(true);
     try {
-      const full = item.tracks?.items.length ? item : await loadCatalogAlbum(item.id);
+      const full = await loadSelection(item);
       if (version !== operation.current) return;
       if (!full?.tracks.items.length) throw new Error();
       if (action === "pin") {
@@ -557,6 +570,7 @@ export default function MusicPoster() {
                   disabled={busy}
                   onChange={(e) => {
                     setQuery(e.target.value);
+                    setSearchError("");
                     setTerm("");
                     setResults([]);
                   }}
@@ -593,7 +607,13 @@ export default function MusicPoster() {
                 <p role="status">Loading…</p>
               ) : (
                 <>
-                  {!(term ? results : matching).length && <p>{query ? "No matches" : "Rotation is empty"}</p>}
+                  {searchError ? (
+                    <p role="alert">{searchError}</p>
+                  ) : (
+                    !(term ? results : matching).length && (
+                      <p>{term ? "No matches" : query ? "No saved matches" : "Rotation is empty"}</p>
+                    )
+                  )}
                   <div className="shelf">
                     {(term ? results.map((a) => a.id) : matching).map((id, index) => {
                       const item = term ? results[index] : lookup(id);

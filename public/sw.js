@@ -33,6 +33,7 @@ self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/.netlify/functions/")) return;
   const navigation = request.mode === "navigate";
   const immutable = /^\/(?:album-covers|assets|_next\/static)\//.test(url.pathname);
   if (!navigation && !immutable && !APP_SHELL.includes(url.pathname)) return;

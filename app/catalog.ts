@@ -146,8 +146,8 @@ async function musicBrainz<T>(path: string): Promise<T> {
   });
   await previous;
   try {
-    if (Date.now() < blockedUntil) throw new CatalogError(429);
-    const wait = Math.max(0, nextRequestAt - Date.now());
+    if (blockedUntil - Date.now() > 1500) throw new CatalogError(429);
+    const wait = Math.max(0, Math.max(nextRequestAt, blockedUntil) - Date.now());
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
 
     const url =
@@ -209,6 +209,61 @@ function toAlbum(release: MusicBrainzRelease, full = false): CatalogAlbum {
   };
 }
 
+const backupSearches = new Map<string, { expires: number; results: CatalogAlbum[] }>();
+let appleBlockedUntil = 0;
+async function apple<T>(params: URLSearchParams): Promise<T> {
+  if (Date.now() < appleBlockedUntil) throw new CatalogError(429);
+  const response = await fetch("/.netlify/functions/itunes?" + params, {
+    signal: AbortSignal.timeout(11000),
+  });
+  if (response.status === 429 || response.status === 503)
+    appleBlockedUntil = Date.now() + Math.max(1, Number(response.headers.get("Retry-After")) || 30) * 1000;
+  if (!response.ok) throw new CatalogError(response.status);
+  return response.json();
+}
+
+async function backupSearch(term: string) {
+  const key = term.trim().toLowerCase();
+  const cached = backupSearches.get(key);
+  if (cached && cached.expires > Date.now()) return cached.results;
+  const results = await apple<CatalogAlbum[]>(new URLSearchParams({ term }));
+  if (!Array.isArray(results)) throw new CatalogError(502);
+  if (backupSearches.size >= 20) backupSearches.delete(backupSearches.keys().next().value!);
+  backupSearches.set(key, { results, expires: Date.now() + 300000 });
+  return results;
+}
+
+// Only explicit searches use the backup. Playback's background lookups stay on MusicBrainz.
+export async function searchRotation(query: string) {
+  try {
+    return await searchCatalog(query);
+  } catch (error) {
+    if (error instanceof CatalogError && error.status === 400) throw error;
+    if (typeof __NETLIFY_CATALOG__ === "undefined" || !__NETLIFY_CATALOG__) throw error;
+    return backupSearch(query);
+  }
+}
+
+export async function loadSelection(item: SpotifyAlbum) {
+  if (item.tracks?.items.length) return item;
+  try {
+    const full = await loadCatalogAlbum(item.id);
+    if (full?.tracks?.items.length || !item.id.startsWith("mbg:")) return full;
+  } catch (error) {
+    if (!item.id.startsWith("mbg:")) throw error;
+  }
+  if (typeof __NETLIFY_CATALOG__ === "undefined" || !__NETLIFY_CATALOG__) return null;
+  const artist = item.artists[0]?.name;
+  if (!artist) return null;
+  const matches = await backupSearch(artist + " " + item.name);
+  const match = matches.find(
+    (a) =>
+      a.name.toLowerCase() === item.name.toLowerCase() &&
+      a.artists[0]?.name.toLowerCase() === artist.toLowerCase(),
+  );
+  return match ? loadCatalogAlbum(match.id) : null;
+}
+
 export async function searchCatalog(query: string): Promise<CatalogAlbum[]> {
   const key = query.trim();
   if (!key) return [];
@@ -262,6 +317,11 @@ async function resolveAlbum(
   if (builtIn) return builtIn;
   const cached = await getCachedAlbum(id);
   if (cached?.tracks.items.length) return cached;
+  if (id.startsWith("itunes:")) {
+    const album = await apple<CatalogAlbum>(new URLSearchParams({ id: id.slice(7) }));
+    if (album.id !== id || !album.tracks?.items?.length) return null;
+    return cacheAlbum(album);
+  }
   if (id.startsWith("mbg:")) {
     const groupId = id.slice(4);
     const releases = await musicBrainz<{ releases?: MusicBrainzRelease[] }>(
